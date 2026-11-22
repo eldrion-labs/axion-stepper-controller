@@ -6,7 +6,7 @@
     "pins": {}
   },
 
-  "motor": "NEMA17",
+  "motor": "NEMA11",
 
   "motors": {
 	"NEMA8": {
@@ -36,6 +36,9 @@
       "run_current": 5,
       "hold_current": 1,
       "internal_rsense": true,
+      "run_amps": 0.67,
+      "hold_amps": 0.2,
+      "rsense_ohms": 0.15,
       "microsteps": 16,
       "idle_timeout": 0.0
     },
