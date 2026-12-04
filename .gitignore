@@ -223,3 +223,4 @@ CircuitPython IMG/
 
 # Axion: CircuitPython libraries are deployed from firmware/lib
 !firmware/lib/
+board-build/

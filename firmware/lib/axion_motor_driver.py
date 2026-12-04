@@ -528,8 +528,16 @@ class MotionController:
         arr = self._ramp_cache.get(key)
         if arr is None:
             gc.collect()   # defragment before a potentially large alloc
-            arr = _accel_delays(v_start, v_end, rate,
-                                self._overhead, self._max_delay)
+            try:
+                arr = _accel_delays(v_start, v_end, rate,
+                                    self._overhead, self._max_delay)
+            except MemoryError:
+                # heap full: drop cached ramps (arrays the active move
+                # still holds stay alive) and try once more
+                self._ramp_cache.clear()
+                gc.collect()
+                arr = _accel_delays(v_start, v_end, rate,
+                                    self._overhead, self._max_delay)
             if len(self._ramp_cache) >= 4:
                 self._ramp_cache.pop(next(iter(self._ramp_cache)))
             self._ramp_cache[key] = arr

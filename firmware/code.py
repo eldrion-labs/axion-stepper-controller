@@ -152,6 +152,7 @@ A driver ERROR (DIAG fault) aborts the sequence; the script then idles with
 the LED breathing red so the state is visible.
 """
 
+import gc
 import time
 
 from axion_motor_driver import MotorDriver, StatusLED, CW, CCW
@@ -817,6 +818,8 @@ try:
     seq = load_sequence(SEQ_FILE)
     say("Loaded %d command(s) from %s" % (len(seq), SEQ_FILE),
         "loaded %d cmds" % len(seq))
+    gc.collect()
+    print("Free memory: %d bytes" % gc.mem_free())
 
     say("Enabling driver...", "enabling")
     drv.enable()
