@@ -49,7 +49,7 @@ axion-stepper-controller/
 | `board` | MCU board type (`"auto"` detects it), Axion PCB `revision` (`"1.0"` or `"1.1"`), optional pin and step-generator overrides |
 | `motor` / `motors` | Active motor profile name, and the named profiles (currents, speed limits, ramps, microstepping) |
 | `io` | Mode and trigger polarity of the terminal pins (D1-D3 on v1.0, D0-D2 on v1.1) |
-| `thermistor` | v1.1 board temperature sensor: divider wiring, NTC constants, shutdown limit |
+| `thermistor` | v1.1 board temperature sensor: divider wiring, NTC constants, derate (`warn_c`) and shutdown (`limit_c`) limits |
 | `led` | Status LED brightness |
 | `i2c.modules` | Attached I2C modules and their settings: `as5601` (encoder), `display` (SSD1306 OLED), `sc16is752` (dual UART + GPIO bridge) |
 
@@ -92,6 +92,13 @@ See `examples/` for full code and wiring notes.
 Set `"revision"` in the `board` section of `config.json` to match your PCB. The shipped `config.json` is set for v1.1; on a v1.0 board change it to `"1.0"` and rename the `io` entries to `d1`-`d3`. A v1.0 setting on a v1.1 board drives D0, which is a user terminal there.
 
 The v1.1 thermistor needs D3 to be an analog pin. Only the XIAO RP2040 has one there; on the XIAO RP2350 and ESP32-C6 the firmware prints a warning and runs without temperature monitoring.
+
+## Thermal and current
+
+- On v1.1 and later, motor current is set in amps RMS per motor profile (`run_amps`, `hold_amps`, `rsense_ohms`, with `rated_current_a` for reference). The shipped defaults are about 75% of rated current for continuous running, with hold at 20-25%.
+- Raising the current toward the rated value makes the motor run hot, and the board with it. At `warn_c` (75 C by default) the firmware prints a warning, flashes the status LED yellow and cuts the run current to 75% until the board cools 5 C. At `limit_c` (85 C) it shuts the driver down.
+- Mount the board on standoffs with an air gap, not flat against the motor. A motor running continuously can reach 85 C on its body, and that heat soaks straight into the board.
+- The XIAO module is rated to 70 C, below the driver's limits, so keep the board well under the thermal warning in normal use.
 
 ## License
 

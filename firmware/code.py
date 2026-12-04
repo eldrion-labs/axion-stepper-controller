@@ -83,10 +83,7 @@ SC16IS752 serial/GPIO bridge ("sc16is752" module in /config.json):
   ext, body                       send /1<body>R to the external system
                                   on channel B; logs its reply
   ext_wait[, timeout_s]           poll the external system (Q) until ready
-  solenoid, n|all, on|off         switch solenoid n (1-4) or all of them
-  solenoid, n, pulse, seconds     on for `seconds`, then off
-  Spare SC16IS752 GPIO (pins 0-7 not used by solenoids; boot-time modes
-  in config.json "gpio"):
+  Spare SC16IS752 GPIO (boot-time modes in config.json "gpio"):
   gpio_mode, n, input|output      change pin n's direction (outputs
                                   start low)
   gpio, n, 0|1                    drive output pin n (also on/off)
@@ -94,6 +91,33 @@ SC16IS752 serial/GPIO bridge ("sc16is752" module in /config.json):
   gpio_wait, n, 0|1[, timeout_s]  wait until input pin n reads 0 or 1;
                                   timeout 0 or omitted = wait forever;
                                   timeout aborts
+Solenoids (Adafruit I2C 8-ch solenoid driver; the "solenoids" module in
+/config.json -- address and the "channels" list live there). n = 1-based
+position in that "channels" list, or the solenoid's name:
+  solenoid, n|name|all, on|off    switch one solenoid, or all of them in
+                                  a single I2C write
+  solenoid, n|name, pulse, s      on for s seconds, then off; the motor
+                                  keeps running meanwhile. Add 'nowait'
+                                  as the LAST field to continue the
+                                  sequence immediately (it turns off on
+                                  its own)
+  solenoid_switch, on_n, off_n    hand-off: on_n on and off_n off in the
+                                  same I2C write (no gap, no overlap)
+Lee disc pump (Smart Pump Module, "lee_pump" module in /config.json; it
+switches its manifold valves itself -- don't drive those solenoids from
+the CSV while the disc pump is in use):
+  disc, pressure, mbar            closed-loop pressure (or mW, if that
+  disc, vacuum, mbar              direction's "control" is "power"); does
+                                  the off -> vent -> valves -> settle -> on
+                                  hand-off when the direction changes
+  disc, off                       pump off, valves left where they are
+  disc, release                   pump off, valves de-energised
+  disc_wait, mbar, tol[, timeout] wait until the reading is within tol of
+                                  mbar; timeout (default 30 s) aborts
+  disc_read                       log pressure and drive power
+  A disc pump fault (outside the safe band, pressure moving the wrong way,
+  SPM error, lost I2C) turns the pump off at once and aborts the sequence
+  at the next command or wait.
   OLED SETTINGS (mode, brightness, flip, dim and sleep timeouts) live in
   /config.json under "i2c" -> "modules" -> "display", not in the CSV.
   Screen mode ("mode" there):
@@ -134,9 +158,20 @@ from axion_motor_driver import MotorDriver, StatusLED, CW, CCW
 
 SEQ_FILE = "/sequence.csv"
 
+# Solenoid names in CSV order, filled at startup from the "channels" list
+# of the "solenoids" module in /config.json (CSV number n = position, 1-based).
+# That module is the ONLY owner of the MCP23017: a second SolenoidBank on the
+# same chip would overwrite the other's outputs on every write.
+SOLENOIDS = ()
+
 oled = None   # AxionDisplay, set at startup if the "display" I2C module
               # is enabled in /config.json and answers on the bus
-sio = None    # SerialIO (SC16IS752: pump, ext, solenoids), likewise
+sio = None    # SerialIO (SC16IS752: pump, ext), likewise
+sol = None    # SolenoidBank ("solenoids" module), set at startup
+lee = None    # PumpSystem ("lee_pump" module), set at startup
+_sol_resets = 0
+_sol_err_reported = False
+_lee_fault_reported = None
 
 
 # ---------------------------------------------------------------- helpers
@@ -154,8 +189,29 @@ def tick(drv):
     """One main-loop pass: motion/safety/LED, then the I2C modules (e.g.
     any deferred OLED write -- a no-op unless text changed and the motor
     is idle). Use this everywhere instead of bare drv.update()."""
+    global _sol_resets, _sol_err_reported, _lee_fault_reported
     drv.update()
-    drv.update_modules()
+    drv.update_modules()     # includes sol.update() (pulses, on-time caps,
+                             # 1 Hz reset check) and lee.update() (limits)
+    if sol is not None:
+        if sol.bus_errors and not _sol_err_reported:  # don't flood console
+            _sol_err_reported = True
+            say("!! solenoid driver I2C error (%s)" % sol.last_error,
+                "!! sol I2C")
+        if sol.resets_detected != _sol_resets:
+            _sol_resets = sol.resets_detected
+            say("!! solenoid driver reset (brown-out?) -- state re-applied",
+                "!! sol reset")
+    if lee is not None and lee.fault and lee.fault != _lee_fault_reported:
+        _lee_fault_reported = lee.fault
+        say("!! disc pump FAULT: %s (pump off)" % lee.fault, "!! disc fault")
+
+
+def halted():
+    """Reason the sequence must stop (other than a driver ERROR), or None."""
+    if lee is not None and lee.fault:
+        return "disc pump fault: %s" % lee.fault
+    return None
 
 
 def say(msg, short=None):
@@ -171,7 +227,7 @@ def pump_until_idle(drv):
     Returns False if the driver entered ERROR."""
     while True:
         tick(drv)
-        if drv.state == drv.ERROR:
+        if drv.state == drv.ERROR or halted():
             return False
         if drv.state != drv.HOMING and not drv.is_moving():
             return True
@@ -183,7 +239,7 @@ def pump_wait(drv, seconds):
         t0 = time.monotonic()
         while time.monotonic() - t0 < seconds:
             tick(drv)
-            if drv.state == drv.ERROR:
+            if drv.state == drv.ERROR or halted():
                 return False
         return True
     finally:
@@ -196,7 +252,7 @@ def pump_wait_trigger(drv, n, timeout=0.0):
         t0 = time.monotonic()
         while True:
             tick(drv)
-            if drv.state == drv.ERROR:
+            if drv.state == drv.ERROR or halted():
                 return False
             if drv.dio_triggered(n):
                 return True
@@ -329,7 +385,7 @@ def cmd_display(drv, a):
 # ---- SC16IS752: pump, external system, solenoids ------------------------
 
 def _part(name):
-    """The SerialIO part `name` ("pump", "ext", "solenoids") or raise."""
+    """The SerialIO part `name` ("pump", "ext") or raise."""
     if sio is None:
         raise RuntimeError("no SC16IS752 (check the sc16is752 module in "
                            "config.json and the console at boot)")
@@ -421,19 +477,54 @@ def cmd_ext_wait(drv, a):
     return drv.state != drv.ERROR
 
 
+# ---- solenoid driver ---------------------------------------------------
+
+def _sol():
+    if sol is None:
+        raise RuntimeError("no solenoid driver (check the solenoids module "
+                           "in config.json and the console at boot)")
+    return sol
+
+
+def _sol_name(which):
+    """CSV solenoid reference -> name: 1-based number or a name."""
+    w = which.lower()
+    if w.isdigit():
+        n = int(w)
+        if not 1 <= n <= len(SOLENOIDS):
+            raise ValueError("solenoid number must be 1-%d, got %d"
+                             % (len(SOLENOIDS), n))
+        return SOLENOIDS[n - 1][0]
+    for name, _ in SOLENOIDS:
+        if name == w:
+            return name
+    raise ValueError("unknown solenoid %r" % which)
+
+
+def _sbus(fn):
+    try:
+        return fn()
+    except OSError as e:
+        raise RuntimeError("solenoid driver I2C error (%s)" % e)
+
+
 def cmd_solenoid(drv, a):
-    sol = _part("solenoids")
+    s = _sol()
+    a, wait = _nowait(a)
     which = a[0].lower()
-    action = a[1].lower()
+    action = a[1].lower() if len(a) > 1 else ""
     if action == "pulse":
         if which == "all" or len(a) < 3:
-            raise ValueError("use: solenoid, n, pulse, seconds")
-        n = int(which)
-        _bus(lambda: sol.set(n, True))
+            raise ValueError("use: solenoid, n, pulse, seconds[, nowait]")
+        name, secs = _sol_name(which), float(a[2])
+        if not wait:
+            _sbus(lambda: s.pulse(name, secs))   # tick() turns it off
+            return True
+        _sbus(lambda: s.on(name))
         try:
-            return pump_wait(drv, float(a[2]))
+            return pump_wait(drv, secs)
         finally:
-            _bus(lambda: sol.set(n, False))
+            _sbus(lambda: s.off(name))
     if action in ("on", "1"):
         on = True
     elif action in ("off", "0"):
@@ -442,14 +533,18 @@ def cmd_solenoid(drv, a):
         raise ValueError("solenoid state must be on/off/1/0/pulse, got %r"
                          % action)
     if which == "all":
-        if on:
-            for n in range(1, len(sol) + 1):
-                _bus(lambda: sol.set(n, True))
-        else:
-            _bus(sol.all_off)
+        names = [n for n, _ in SOLENOIDS]
+        _sbus(lambda: s.on(*names) if on else s.off(*names))
     else:
-        n = int(which)
-        _bus(lambda: sol.set(n, on))
+        name = _sol_name(which)
+        _sbus(lambda: s.set(name, on))
+    return True
+
+
+def cmd_solenoid_switch(drv, a):
+    s = _sol()
+    on_n, off_n = _sol_name(a[0]), _sol_name(a[1])
+    _sbus(lambda: s.switch(on=[on_n], off=[off_n]))
     return True
 
 
@@ -501,7 +596,7 @@ def cmd_gpio_wait(drv, a):
         next_poll = 0.0
         while True:
             tick(drv)
-            if drv.state == drv.ERROR:
+            if drv.state == drv.ERROR or halted():
                 return False
             now = time.monotonic()
             if now >= next_poll:          # ~100 Hz: keep the shared I2C
@@ -514,6 +609,76 @@ def cmd_gpio_wait(drv, a):
                 return False
     finally:
         drv.led_override = None
+
+
+# ---- Lee disc pump ---------------------------------------------------------
+
+def _lee():
+    if lee is None:
+        raise RuntimeError("no disc pump (check the lee_pump module in "
+                           "config.json and the console at boot)")
+    return lee
+
+
+def _lbus(fn):
+    try:
+        return fn()
+    except OSError as e:
+        raise RuntimeError("disc pump I2C error (%s)" % e)
+
+
+def cmd_disc(drv, a):
+    p = _lee()
+    what = a[0].lower()
+    if what in ("pressure", "vacuum"):
+        if len(a) < 2:
+            raise ValueError("use: disc, %s, value" % what)
+        _lbus(lambda: p.run(what, float(a[1])))
+    elif what == "off":
+        _lbus(p.stop)
+    elif what == "release":
+        _lbus(p.release)
+    else:
+        raise ValueError("disc: expected pressure/vacuum/off/release, got %r"
+                         % a[0])
+    return drv.state != drv.ERROR and not halted()
+
+
+def cmd_disc_wait(drv, a):
+    p = _lee()
+    target, tol = float(a[0]), float(a[1])
+    timeout = float(a[2]) if len(a) > 2 else 30.0
+    if not p.running:
+        raise RuntimeError("disc_wait: the disc pump is not running")
+    drv.led_override = StatusLED.WAITING
+    try:
+        t0 = time.monotonic()
+        while True:
+            tick(drv)
+            if drv.state == drv.ERROR or halted():
+                return False
+            v = p.last_pressure
+            if v is not None and abs(v - target) <= tol:
+                say("    disc at %.1f mbar after %.1fs"
+                    % (v, time.monotonic() - t0), "disc %.1f ok" % v)
+                return True
+            if time.monotonic() - t0 > timeout:
+                say("!! disc_wait: %.1f mbar, not within %.1f of %.1f after "
+                    "%.0fs" % (v if v is not None else float("nan"), tol,
+                               target, timeout), "!! disc_wait timeout")
+                return False
+    finally:
+        drv.led_override = None
+
+
+def cmd_disc_read(drv, a):
+    p = _lee()
+    v = _lbus(lambda: p.pressure)
+    mw = _lbus(lambda: p.pump.drive_power)
+    say("    disc: %.1f mbar, %.0f mW, %s, %s"
+        % (v, mw, p.direction or "valves unknown",
+           "running" if p.running else "off"), "disc %.1f mbar" % v)
+    return True
 
 
 COMMANDS = {
@@ -546,10 +711,14 @@ COMMANDS = {
     "ext": (cmd_ext, 1),
     "ext_wait": (cmd_ext_wait, 0),
     "solenoid": (cmd_solenoid, 2),
+    "solenoid_switch": (cmd_solenoid_switch, 2),
     "gpio_mode": (cmd_gpio_mode, 2),
     "gpio": (cmd_gpio, 2),
     "gpio_read": (cmd_gpio_read, 1),
     "gpio_wait": (cmd_gpio_wait, 2),
+    "disc": (cmd_disc, 1),
+    "disc_wait": (cmd_disc_wait, 2),
+    "disc_read": (cmd_disc_read, 0),
 }
 
 
@@ -624,6 +793,25 @@ if oled is not None:
     print("Display: OLED, %s mode" % oled.mode)
 
 sio = drv.modules.get("sc16is752")
+
+sol = drv.modules.get("solenoids")
+if sol is not None:
+    SOLENOIDS = tuple((str(n), ch) for n, ch in
+                      drv.config.module("solenoids").get("channels", []))
+    print("Solenoids: %s" % ", ".join("%d=%s(ch%d)" % (i + 1, n, ch)
+                                      for i, (n, ch) in enumerate(SOLENOIDS)))
+else:
+    print("Solenoids: module not loaded -- solenoid commands will fail")
+
+lee = drv.modules.get("lee_pump")
+if lee is not None:
+    # vent/settle waits keep the motor's step pipeline fed
+    lee.sleep = lambda s: pump_wait(drv, s)
+    if sol is not None:
+        for v in lee.valves:
+            if v not in [n for n, _ in SOLENOIDS]:
+                print("!! lee_pump valve %r is not in the solenoids "
+                      "channels list" % v)
 
 try:
     seq = load_sequence(SEQ_FILE)
@@ -707,7 +895,11 @@ try:
             "%d %s %s" % (line_no, name, ",".join(args)))
         fail_msg = "see console"
         try:
+            if halted():
+                raise RuntimeError(halted())
             ok = COMMANDS[name][0](drv, args)
+            if ok and halted():
+                raise RuntimeError(halted())
         except (ValueError, RuntimeError) as e:
             say("!! line %d failed: %s" % (line_no, e), "!! %s" % e)
             fail_msg = str(e)
@@ -754,14 +946,27 @@ except ValueError as e:
 except KeyboardInterrupt:
     print("\nInterrupted.")
 finally:
+    if lee is not None:
+        try:
+            lee.sleep = time.sleep   # no tick() during shutdown
+            lee.release()
+            print("Disc pump off, valves released.")
+        except Exception as e:
+            print("!! could not stop the disc pump:", e)
     try:
         drv.disable()
         print("Driver disabled (outputs off).")
     except Exception as e:
         print("!! could not disable driver:", e)
+    if sol is not None:
+        try:
+            sol.all_off()
+            print("Solenoids off.")
+        except Exception as e:
+            print("!! could not turn solenoids off:", e)
     if sio is not None:
         try:
             sio.shutdown()
-            print("Solenoids off, pump stopped.")
+            print("Pump stopped.")
         except Exception as e:
             print("!! could not shut down SC16IS752 outputs:", e)
