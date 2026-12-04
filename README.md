@@ -20,11 +20,11 @@ This repo contains the hardware design files, the CircuitPython firmware, and ex
 axion-stepper-controller/
 ├── hardware/          # KiCad schematic, PCB layout, gerbers, BOM
 ├── firmware/          # CircuitPython firmware: copy its contents to the board
-│   ├── code.py        #   CSV sequence runner
+│   ├── code.py        #   starts the sequence runner (lib/axion_runner.py)
 │   ├── config.json    #   board, motor profiles, IO, I2C modules
 │   ├── lib/           #   axion_* driver library + Adafruit dependencies
 │   ├── CSV Sequence Scripts/   # example sequences
-│   └── code-*_test.py #   TMC2209 and AS5601 bring-up tests
+│   └── Tests/         #   hardware bring-up tests (copy one to the board as code.py)
 ├── examples/          # Example projects built on Axion
 ├── docs/              # Additional documentation
 ├── LICENSE-HARDWARE   # License covering hardware/ design files
@@ -37,7 +37,7 @@ axion-stepper-controller/
 1. Install [CircuitPython](https://circuitpython.org/) on the XIAO board fitted to your Axion.
 2. Copy `code.py`, `config.json` and the `lib/` folder from [`firmware/`](firmware) to the board.
 3. Edit `config.json`: set `"motor"` to the profile that matches your motor (or add your own under `"motors"`), and enable or disable the I2C modules you have attached.
-4. Copy one of the files from `firmware/CSV Sequence Scripts/` to the board as `sequence.csv`. The command list is documented at the top of `code.py`.
+4. Copy one of the files from `firmware/CSV Sequence Scripts/` to the board as `sequence.csv`. The command list is documented at the top of `lib/axion_runner.py`.
 5. Wire your stepper motor and power supply per the diagrams in `docs/`.
 
 ## Configuration

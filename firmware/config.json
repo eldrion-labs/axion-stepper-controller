@@ -108,7 +108,7 @@
         "home_angle": 2131
       },
       "display": {
-        "enabled": true,
+        "enabled": false,
         "mode": "message",
         "flip": true,
         "brightness": 0.8,

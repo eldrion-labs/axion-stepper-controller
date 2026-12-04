@@ -440,13 +440,15 @@ def _accel_delays(v_start, v_end, accel, overhead, max_delay):
             "ramp needs %d steps (> %d): reduce speed or raise accel/decel"
             % (n, _MAX_RAMP_STEPS))
     a2 = 2.0 * (accel if v_end >= v_start else -accel)
-    out = array.array("H")     # 16-bit entries: half the RAM of "L"
+    # 16-bit entries (half the RAM of "L"), allocated once at full size:
+    # growing by append() reallocates over and over and fragments the
+    # heap until a few-KB block can no longer be found
+    out = array.array("H", bytes(2 * n))
     v0sq = v_start * v_start
     v_floor_sq = 2.0 * accel
     # local bindings: this loop runs up to thousands of iterations in
     # interpreted CircuitPython, so attribute lookups matter
     sqrt = math.sqrt
-    append = out.append
     for i in range(1, n + 1):
         vsq = v0sq + a2 * i
         if vsq < v_floor_sq:
@@ -456,7 +458,7 @@ def _accel_delays(v_start, v_end, accel, overhead, max_delay):
             d = 1
         elif d > max_delay:
             d = max_delay
-        append(d)
+        out[i - 1] = d
     return out
 
 
@@ -612,12 +614,9 @@ class MotionController:
         if n_acc:
             acc_arr = self._ramp(0, v, accel)
             if len(acc_arr) > n_acc:
-                # triangular profile: keep the head; explicit copy, never
-                # mutate the cache
-                head = array.array("H")
-                for k in range(n_acc):
-                    head.append(acc_arr[k])
-                acc_arr = head
+                # triangular profile: keep the head (a slice is a copy,
+                # so the cached array is never mutated)
+                acc_arr = acc_arr[:n_acc]
             self._pending.append([acc_arr, 0])
         self._decel_len = n_dec
         self.phase = self.ACCEL if n_acc else self.CRUISE
@@ -727,11 +726,8 @@ class MotionController:
             arr = self._ramp(v, 0, self._decel_rate)
         if self._decel_len and len(arr) > self._decel_len:
             # keep the tail (slow end) so the ramp still terminates at the
-            # floor speed; explicit copy -- never mutate a cached array
-            trimmed = array.array("H")
-            for k in range(len(arr) - self._decel_len, len(arr)):
-                trimmed.append(arr[k])
-            arr = trimmed
+            # floor speed; a slice is a copy -- never mutate a cached array
+            arr = arr[len(arr) - self._decel_len:]
         self._pending.append([arr, 0])
 
     def pump(self):
