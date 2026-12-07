@@ -70,11 +70,70 @@ def _tmc_crc8(data):
     return crc
 
 
+_SQRT2 = math.sqrt(2.0)
+_VFS = {1: 0.180, 0: 0.325}    # sense full-scale voltage by CHOPCONF.vsense
+
+
+def tmc_current_settings(run_amps, hold_amps, rsense_ohms):
+    """External-sense current scaling (PCB revision >= 1.1).
+
+    I_rms = (CS + 1) / 32 * Vfs / (Rsense + 0.02) / sqrt(2)
+    with Vfs = 0.180 V (vsense=1) or 0.325 V (vsense=0); the 0.02 ohm is
+    the internal bond-wire / trace resistance from the datasheet.
+
+    vsense=1 is preferred (finer steps, less sense-resistor dissipation)
+    and is used whenever run_amps fits in its range. CS is always rounded
+    DOWN, so the actual current never exceeds the requested one. IRUN and
+    IHOLD share vsense. There is no zero setting: IHOLD = 0 is still 1/32
+    of full scale, so hold_amps below that minimum is an error.
+
+    Returns (vsense, irun, ihold, run_amps_actual, hold_amps_actual).
+    Raises ValueError for currents the hardware cannot set."""
+    if not rsense_ohms or rsense_ohms <= 0:
+        raise ValueError("rsense_ohms must be > 0 (got %r)" % rsense_ohms)
+    if not run_amps or run_amps <= 0:
+        raise ValueError("run_amps must be > 0 (got %r)" % run_amps)
+    if not hold_amps or hold_amps <= 0:
+        raise ValueError("hold_amps must be > 0 (got %r)" % hold_amps)
+    if hold_amps > run_amps:
+        raise ValueError("hold_amps (%.3f A) > run_amps (%.3f A)"
+                         % (hold_amps, run_amps))
+
+    def amps(cs, vsense):
+        return (cs + 1) / 32.0 * _VFS[vsense] / (rsense_ohms + 0.02) / _SQRT2
+
+    def cs_for(a, vsense):
+        # largest CS with amps(CS) <= a (tiny epsilon: float noise must
+        # not drop an exact hit by one step)
+        return int(a * 32.0 * (rsense_ohms + 0.02) * _SQRT2
+                   / _VFS[vsense] + 1e-9) - 1
+
+    for vsense in (1, 0):
+        irun = cs_for(run_amps, vsense)
+        if irun <= 31:
+            break
+    if irun > 31:
+        raise ValueError("run_amps %.3f A is above the %.3f A maximum for "
+                         "Rsense %.3f ohm" % (run_amps, amps(31, 0),
+                                              rsense_ohms))
+    if irun < 0:
+        raise ValueError("run_amps %.3f A is below the %.3f A minimum for "
+                         "Rsense %.3f ohm" % (run_amps, amps(0, 1),
+                                              rsense_ohms))
+    ihold = cs_for(hold_amps, vsense)
+    if ihold < 0:
+        raise ValueError("hold_amps %.3f A is below the %.3f A minimum for "
+                         "Rsense %.3f ohm" % (hold_amps, amps(0, vsense),
+                                              rsense_ohms))
+    return (vsense, irun, ihold, amps(irun, vsense), amps(ihold, vsense))
+
+
 class TMC2209:
     # Register map (subset)
     GCONF      = 0x00
     GSTAT      = 0x01
     IFCNT      = 0x02
+    IOIN       = 0x06
     IHOLD_IRUN = 0x10
     TPOWERDOWN = 0x11
     TSTEP      = 0x12
@@ -143,7 +202,61 @@ class TMC2209:
             raise RuntimeError("TMC2209: write not accepted (reg 0x%02X)" % reg)
 
     # --- configuration ---------------------------------------------------
-    def configure(self, params):
+    IOIN_VERSION = 0x21
+
+    def wait_ready(self, timeout=2.0):
+        """Poll IOIN until the chip answers with version 0x21, i.e. VS
+        (motor power) is up and the UART is alive. Config written before
+        that is lost: with USB powering the MCU first, the driver wakes
+        later on its reset defaults. Raises RuntimeError on timeout."""
+        t0 = time.monotonic()
+        last = None
+        while True:
+            try:
+                ver = (self.read_reg(self.IOIN) >> 24) & 0xFF
+                if ver == self.IOIN_VERSION:
+                    return
+                last = "IOIN version 0x%02X, expected 0x%02X" % (
+                    ver, self.IOIN_VERSION)
+            except RuntimeError as e:
+                last = str(e)
+            if time.monotonic() - t0 > timeout:
+                raise RuntimeError("TMC2209 not ready after %.1f s (%s)"
+                                   % (timeout, last))
+            time.sleep(0.05)
+
+    def configure(self, params, external_sense=False):
+        """Write the full driver configuration and clear GSTAT.
+
+        external_sense=False (PCB revision 1.0): VREF is the current
+        reference (I_scale_analog=1), run_current / hold_current are raw
+        IRUN / IHOLD values, internal_rsense follows the motor profile and
+        CHOPCONF keeps its reset defaults apart from MRES.
+
+        external_sense=True (PCB revision >= 1.1): sense resistors on
+        BRA/BRB, VREF tied to GND. I_scale_analog=0, internal_Rsense=0;
+        vsense / IRUN / IHOLD come from run_amps, hold_amps and
+        rsense_ohms (see tmc_current_settings), and CHOPCONF is written
+        in full. The output stage is left OFF (TOFF=0): the caller
+        switches it on with outputs_on() once everything is written.
+
+        Calling this before wait_ready() has succeeded is pointless: an
+        unpowered chip drops the writes."""
+        if external_sense:
+            self._configure_external(params)
+        else:
+            self._configure_vref(params)
+
+        # StallGuard: store the threshold, but leave the DIAG stall output
+        # DISABLED (TCOOLTHRS=0) for normal operation. StallGuard is
+        # meaningless at low velocities and false-triggers; it is armed only
+        # for sensorless homing via stall_enable(). DIAG still asserts on
+        # real driver faults (overtemp, coil shorts) regardless.
+        self.write_verified(self.SGTHRS, params["sgthrs"] & 0xFF)
+        self.write_verified(self.TCOOLTHRS, 0)
+
+    def _configure_vref(self, params):
+        # PCB revision 1.0 -- unchanged behaviour.
         # GCONF: pdn_disable=1 (UART mode), mstep_reg_select=1 (MRES from
         # CHOPCONF), I_scale_analog=1 (VREF is the current reference).
         # internal_Rsense (bit 1) MUST be set on boards with BRA/BRB tied to
@@ -171,13 +284,48 @@ class TMC2209:
 
         self.write_verified(self.TPOWERDOWN, 20)
 
-        # StallGuard: store the threshold, but leave the DIAG stall output
-        # DISABLED (TCOOLTHRS=0) for normal operation. StallGuard is
-        # meaningless at low velocities and false-triggers; it is armed only
-        # for sensorless homing via stall_enable(). DIAG still asserts on
-        # real driver faults (overtemp, coil shorts) regardless.
-        self.write_verified(self.SGTHRS, params["sgthrs"] & 0xFF)
-        self.write_verified(self.TCOOLTHRS, 0)
+    # CHOPCONF fields for the external-sense configuration (bench-verified
+    # on Axion V1.1 reworked to the V1.2 power topology)
+    _CHOP_HSTRT = 5
+    _CHOP_HEND = 0
+    _CHOP_TBL = 2
+    _TOFF_RUN = 3
+
+    def _configure_external(self, params):
+        vsense, irun, ihold, run_a, hold_a = tmc_current_settings(
+            params["run_amps"], params["hold_amps"], params["rsense_ohms"])
+
+        # GCONF = 0x1C0: pdn_disable=1 (bit 6, UART mode),
+        # mstep_reg_select=1 (bit 7, MRES from CHOPCONF), multistep_filt=1
+        # (bit 8, reset default). I_scale_analog=0 (bit 0: VREF is tied to
+        # GND, so the internal reference is used) and internal_Rsense=0
+        # (bit 1: real sense resistors on BRA/BRB).
+        self.write_verified(self.GCONF, (1 << 6) | (1 << 7) | (1 << 8))
+
+        # CHOPCONF, written in full with TOFF=0 (outputs off): the coils
+        # must not be driven before IHOLD_IRUN holds the real currents.
+        # _toff is what outputs_on() restores.
+        chop = ((self._CHOP_HSTRT & 0x7) << 4) \
+            | ((self._CHOP_HEND & 0xF) << 7) \
+            | ((self._CHOP_TBL & 0x3) << 15) \
+            | (vsense << 17) \
+            | (self._MRES[params["microsteps"]] << 24) \
+            | (1 << 28)                              # intpol
+        self.write_verified(self.CHOPCONF, chop)
+        self._toff = self._TOFF_RUN
+
+        # IHOLD_IRUN = IHOLDDELAY<<16 | IRUN<<8 | IHOLD
+        self.write_verified(self.IHOLD_IRUN,
+                            (6 << 16) | (irun << 8) | ihold)
+        self.write_verified(self.TPOWERDOWN, 20)
+
+        # Clear the latched GSTAT flags last (write 1 to clear): "reset"
+        # stays clear from here until the chip loses power or restarts,
+        # which is what MotorDriver.update() watches for.
+        self.write_verified(self.GSTAT, 0x07)
+
+        self.vsense, self.irun, self.ihold = vsense, irun, ihold
+        self.run_amps, self.hold_amps = run_a, hold_a
 
     FCLK = 12_000_000  # internal clock (approx; datasheet typ 12 MHz)
 
@@ -292,13 +440,15 @@ def _accel_delays(v_start, v_end, accel, overhead, max_delay):
             "ramp needs %d steps (> %d): reduce speed or raise accel/decel"
             % (n, _MAX_RAMP_STEPS))
     a2 = 2.0 * (accel if v_end >= v_start else -accel)
-    out = array.array("H")     # 16-bit entries: half the RAM of "L"
+    # 16-bit entries (half the RAM of "L"), allocated once at full size:
+    # growing by append() reallocates over and over and fragments the
+    # heap until a few-KB block can no longer be found
+    out = array.array("H", bytes(2 * n))
     v0sq = v_start * v_start
     v_floor_sq = 2.0 * accel
     # local bindings: this loop runs up to thousands of iterations in
     # interpreted CircuitPython, so attribute lookups matter
     sqrt = math.sqrt
-    append = out.append
     for i in range(1, n + 1):
         vsq = v0sq + a2 * i
         if vsq < v_floor_sq:
@@ -308,7 +458,7 @@ def _accel_delays(v_start, v_end, accel, overhead, max_delay):
             d = 1
         elif d > max_delay:
             d = max_delay
-        append(d)
+        out[i - 1] = d
     return out
 
 
@@ -380,8 +530,16 @@ class MotionController:
         arr = self._ramp_cache.get(key)
         if arr is None:
             gc.collect()   # defragment before a potentially large alloc
-            arr = _accel_delays(v_start, v_end, rate,
-                                self._overhead, self._max_delay)
+            try:
+                arr = _accel_delays(v_start, v_end, rate,
+                                    self._overhead, self._max_delay)
+            except MemoryError:
+                # heap full: drop cached ramps (arrays the active move
+                # still holds stay alive) and try once more
+                self._ramp_cache.clear()
+                gc.collect()
+                arr = _accel_delays(v_start, v_end, rate,
+                                    self._overhead, self._max_delay)
             if len(self._ramp_cache) >= 4:
                 self._ramp_cache.pop(next(iter(self._ramp_cache)))
             self._ramp_cache[key] = arr
@@ -456,12 +614,9 @@ class MotionController:
         if n_acc:
             acc_arr = self._ramp(0, v, accel)
             if len(acc_arr) > n_acc:
-                # triangular profile: keep the head; explicit copy, never
-                # mutate the cache
-                head = array.array("H")
-                for k in range(n_acc):
-                    head.append(acc_arr[k])
-                acc_arr = head
+                # triangular profile: keep the head (a slice is a copy,
+                # so the cached array is never mutated)
+                acc_arr = acc_arr[:n_acc]
             self._pending.append([acc_arr, 0])
         self._decel_len = n_dec
         self.phase = self.ACCEL if n_acc else self.CRUISE
@@ -571,11 +726,8 @@ class MotionController:
             arr = self._ramp(v, 0, self._decel_rate)
         if self._decel_len and len(arr) > self._decel_len:
             # keep the tail (slow end) so the ramp still terminates at the
-            # floor speed; explicit copy -- never mutate a cached array
-            trimmed = array.array("H")
-            for k in range(len(arr) - self._decel_len, len(arr)):
-                trimmed.append(arr[k])
-            arr = trimmed
+            # floor speed; a slice is a copy -- never mutate a cached array
+            arr = arr[len(arr) - self._decel_len:]
         self._pending.append([arr, 0])
 
     def pump(self):
@@ -709,6 +861,20 @@ class MotorDriver:
         print("Board: %s" % self.board.describe())
         print("Motor profile: %s" % (config.motor_name or "(defaults)"))
 
+        # Current sensing. PCB revision >= 1.1 has real sense resistors on
+        # BRA/BRB and VREF tied to GND, so currents are set in amps from
+        # run_amps / hold_amps / rsense_ohms. Revision 1.0 keeps the VREF
+        # reference and raw run_current / hold_current values. Checked here
+        # so a bad profile fails at boot, not at the first enable().
+        self.external_sense = float(self.board.revision) >= 1.1
+        if self.external_sense:
+            _, irun, ihold, run_a, hold_a = tmc_current_settings(
+                self.params["run_amps"], self.params["hold_amps"],
+                self.params["rsense_ohms"])
+            print("Motor current: run %.3f A RMS (IRUN %d), hold %.3f A "
+                  "RMS (IHOLD %d), Rsense %.3f ohm"
+                  % (run_a, irun, hold_a, ihold, self.params["rsense_ohms"]))
+
         # driver enable (active low). Start disabled. PCB rev 1.1 has no
         # MCU-driven ENN (self.enn is None): see _outputs().
         self.enn = None
@@ -737,6 +903,11 @@ class MotorDriver:
                 self.tmc.outputs_off()
             except RuntimeError:
                 pass
+
+        # Driver reset watch (see update()): GSTAT.reset set means the
+        # TMC2209 lost power or restarted and is back on its defaults.
+        self.driver_resets = 0         # times update() re-ran configure()
+        self._gstat_last_poll = 0.0
 
         self.motion = MotionController(self.board.make_stepgen(),
                                        self.board.pin("dir"), self.params)
@@ -822,8 +993,13 @@ class MotorDriver:
         self.temperature = self.thermistor.read_c()
         return self.temperature
 
+    def _configure(self):
+        """Wait for the driver to be powered, then write its config."""
+        self.tmc.wait_ready()
+        self.tmc.configure(self.params, self.external_sense)
+
     def enable(self):
-        self.tmc.configure(self.params)
+        self._configure()
         self._outputs(True)
         # StealthChop runs its automatic tuning (AT#1) at standstill after
         # enable; datasheet wants >=130 ms powered standstill before the
@@ -1076,6 +1252,8 @@ class MotorDriver:
             elif not self.motion.moving:
                 self.state = self.HOLDING
 
+        self._check_driver_reset()
+
         # idle auto-disable: standstill current is continuous heat. If the
         # driver has sat in HOLDING past idle_timeout, cut it.
         if self.state == self.HOLDING:
@@ -1101,6 +1279,45 @@ class MotorDriver:
         if self.led_override is not None and self.state != self.ERROR:
             led_state = self.led_override
         self.led.update(led_state)
+
+    GSTAT_POLL_S = 0.5
+
+    def _check_driver_reset(self):
+        """Throttled GSTAT poll. If the reset flag is set the TMC2209 has
+        lost its configuration (brownout, or motor power applied after USB
+        powered the MCU) and is running on its defaults -- on PCB revision
+        1.1 that means outputs ON at full current scale. Re-run
+        configure(): outputs come back on only if the driver was enabled,
+        so a DISABLED / ERROR driver is left off. UART errors are ignored
+        here (no motor power yet); the reset flag is read once power is
+        back."""
+        now = time.monotonic()
+        if now - self._gstat_last_poll < self.GSTAT_POLL_S:
+            return
+        self._gstat_last_poll = now
+        try:
+            if not self.tmc.read_reg(self.tmc.GSTAT) & 0x01:
+                return
+        except RuntimeError:
+            return
+        self.driver_resets += 1
+        print("WARNING: TMC2209 reset detected (GSTAT.reset) -- driver "
+              "lost power or restarted; re-writing its configuration")
+        try:
+            self._configure()
+            # configure() wrote the base MRES; a move that has geared down
+            # must keep the resolution its step rate was planned for
+            if self._hw_usteps not in (None, self.params["microsteps"]):
+                self.tmc.set_mres(self._hw_usteps)
+            if self.state in (self.ERROR, self.DISABLED):
+                self._outputs(False)
+            else:
+                self._outputs(True)
+        except RuntimeError as e:
+            self.motion.estop()
+            self._outputs(False)
+            self.error_msg = "driver reset, reconfigure failed: %s" % e
+            self.state = self.ERROR
 
     def clear_error(self):
         if self.state == self.ERROR:

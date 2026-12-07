@@ -20,11 +20,11 @@ This repo contains the hardware design files, the CircuitPython firmware, and ex
 axion-stepper-controller/
 ├── hardware/          # KiCad schematic, PCB layout, gerbers, BOM
 ├── firmware/          # CircuitPython firmware: copy its contents to the board
-│   ├── code.py        #   CSV sequence runner
+│   ├── code.py        #   starts the sequence runner (lib/axion_runner.py)
 │   ├── config.json    #   board, motor profiles, IO, I2C modules
 │   ├── lib/           #   axion_* driver library + Adafruit dependencies
 │   ├── CSV Sequence Scripts/   # example sequences
-│   └── code-*_test.py #   TMC2209 and AS5601 bring-up tests
+│   └── Tests/         #   hardware bring-up tests (copy one to the board as code.py)
 ├── examples/          # Example projects built on Axion
 ├── docs/              # Additional documentation
 ├── LICENSE-HARDWARE   # License covering hardware/ design files
@@ -37,7 +37,7 @@ axion-stepper-controller/
 1. Install [CircuitPython](https://circuitpython.org/) on the XIAO board fitted to your Axion.
 2. Copy `code.py`, `config.json` and the `lib/` folder from [`firmware/`](firmware) to the board.
 3. Edit `config.json`: set `"motor"` to the profile that matches your motor (or add your own under `"motors"`), and enable or disable the I2C modules you have attached.
-4. Copy one of the files from `firmware/CSV Sequence Scripts/` to the board as `sequence.csv`. The command list is documented at the top of `code.py`.
+4. Copy one of the files from `firmware/CSV Sequence Scripts/` to the board as `sequence.csv`. The command list is documented at the top of `lib/axion_runner.py`.
 5. Wire your stepper motor and power supply per the diagrams in `docs/`.
 
 ## Configuration
@@ -49,7 +49,7 @@ axion-stepper-controller/
 | `board` | MCU board type (`"auto"` detects it), Axion PCB `revision` (`"1.0"` or `"1.1"`), optional pin and step-generator overrides |
 | `motor` / `motors` | Active motor profile name, and the named profiles (currents, speed limits, ramps, microstepping) |
 | `io` | Mode and trigger polarity of the terminal pins (D1-D3 on v1.0, D0-D2 on v1.1) |
-| `thermistor` | v1.1 board temperature sensor: divider wiring, NTC constants, shutdown limit |
+| `thermistor` | v1.1 board temperature sensor: divider wiring, NTC constants, derate (`warn_c`) and shutdown (`limit_c`) limits |
 | `led` | Status LED brightness |
 | `i2c.modules` | Attached I2C modules and their settings: `as5601` (encoder), `display` (SSD1306 OLED), `sc16is752` (dual UART + GPIO bridge) |
 
@@ -92,6 +92,13 @@ See `examples/` for full code and wiring notes.
 Set `"revision"` in the `board` section of `config.json` to match your PCB. The shipped `config.json` is set for v1.1; on a v1.0 board change it to `"1.0"` and rename the `io` entries to `d1`-`d3`. A v1.0 setting on a v1.1 board drives D0, which is a user terminal there.
 
 The v1.1 thermistor needs D3 to be an analog pin. Only the XIAO RP2040 has one there; on the XIAO RP2350 and ESP32-C6 the firmware prints a warning and runs without temperature monitoring.
+
+## Thermal and current
+
+- On v1.1 and later, motor current is set in amps RMS per motor profile (`run_amps`, `hold_amps`, `rsense_ohms`, with `rated_current_a` for reference). The shipped defaults are about 75% of rated current for continuous running, with hold at 20-25%.
+- Raising the current toward the rated value makes the motor run hot, and the board with it. At `warn_c` (75 C by default) the firmware prints a warning, flashes the status LED yellow and cuts the run current to 75% until the board cools 5 C. At `limit_c` (85 C) it shuts the driver down.
+- Mount the board on standoffs with an air gap, not flat against the motor. A motor running continuously can reach 85 C on its body, and that heat soaks straight into the board.
+- The XIAO module is rated to 70 C, below the driver's limits, so keep the board well under the thermal warning in normal use.
 
 ## License
 

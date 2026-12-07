@@ -59,8 +59,19 @@ MOTOR_DEFAULTS = {
     # Motor 11HS12-0674S rated 0.67A/phase:
     #   IRUN=11 -> (12/32)*1.21 = ~0.45A peak (~70% of rating)
     #   IHOLD=2 -> ( 3/32)*1.21 = ~0.11A peak
-    "run_current": 11,          # IRUN 0..31
+    # ^ PCB revision 1.0 only. Revision >= 1.1 uses run_amps / hold_amps /
+    #   rsense_ohms below instead and ignores run_current, hold_current
+    #   and internal_rsense.
+    "run_current": 11,          # IRUN 0..31 (revision 1.0)
     "hold_current": 3,          # IHOLD 0..31 -- standstill heat is continuous
+    # PCB revision >= 1.1: external sense resistors on BRA/BRB, VREF tied
+    # to GND. vsense / IRUN / IHOLD are computed from these (rounded DOWN,
+    # never above the request; see axion_motor_driver.tmc_current_settings).
+    # No defaults on purpose: a 1.1+ profile without them fails at boot
+    # rather than guessing a motor current.
+    "run_amps": None,           # motor run current, A RMS
+    "hold_amps": None,          # standstill current, A RMS
+    "rsense_ohms": None,        # sense resistor value (R7/R8), ohms
     "internal_rsense": True,    # MUST match board build: True = BRA/BRB tied
                                 # to GND + VREF current reference (this
                                 # board). Leaving this False on an internal-

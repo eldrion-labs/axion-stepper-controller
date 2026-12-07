@@ -5,11 +5,9 @@
     "step_backend": "auto",
     "pins": {}
   },
-
   "motor": "NEMA17",
-
   "motors": {
-	"NEMA8": {
+    "NEMA8": {
       "accel": 20000.0,
       "decel": 20000.0,
       "low_speed_cutoff": 100.0,
@@ -36,6 +34,9 @@
       "run_current": 5,
       "hold_current": 1,
       "internal_rsense": true,
+      "run_amps": 0.67,
+      "hold_amps": 0.2,
+      "rsense_ohms": 0.15,
       "microsteps": 16,
       "idle_timeout": 0.0
     },
@@ -66,17 +67,24 @@
       "run_current": 30,
       "hold_current": 3,
       "internal_rsense": true,
+      "run_amps": 0.67,
+      "hold_amps": 0.2,
+      "rsense_ohms": 0.15,
       "microsteps": 16,
       "idle_timeout": 0.0
     }
   },
-
   "io": {
-    "d0": {"mode": "output"},
-    "d1": {"mode": "input", "trigger": "low"},
-    "d2": {"mode": "input", "trigger": "low"}
+    "d0": {
+      "mode": "output"
+    },
+    "d1": {
+      "mode": "output"
+    },
+    "d2": {
+      "mode": "output"
+    }
   },
-
   "thermistor": {
     "enabled": true,
     "wiring": "ntc_to_gnd",
@@ -86,11 +94,9 @@
     "limit_c": 85,
     "poll_ms": 500
   },
-
   "led": {
     "brightness": 0.15
   },
-
   "i2c": {
     "frequency": 400000,
     "modules": {
@@ -99,10 +105,10 @@
         "invert": false,
         "poll_ms": 25,
         "stall_usteps": 200,
-        "home_angle": 2070
+        "home_angle": 2131
       },
       "display": {
-        "enabled": true,
+        "enabled": false,
         "mode": "message",
         "flip": true,
         "brightness": 0.8,
@@ -112,12 +118,59 @@
         "address": 60,
         "colstart": 0
       },
+      "solenoids": {
+        "enabled": true,
+        "address": 32,
+        "channels": [
+          [
+            "sol1_24v",
+            4
+          ],
+          [
+            "sol2_24v",
+            5
+          ],
+          [
+            "sol3_12v",
+            0
+          ],
+          [
+            "sol4_12v",
+            1
+          ]
+        ],
+        "max_on_s": {}
+      },
+      "lee_pump": {
+        "enabled": true,
+        "address": 37,
+        "valves": [
+          "sol3_12v",
+          "sol4_12v"
+        ],
+        "power_limit_mw": 1000,
+        "vent_s": 0.5,
+        "settle_s": 0.05,
+        "poll_ms": 100,
+        "pressure": {
+          "control": "pid",
+          "pid_p": 5.0,
+          "pid_i": 10.0,
+          "limit": 150.0
+        },
+        "vacuum": {
+          "control": "pid",
+          "pid_p": -5.0,
+          "pid_i": -10.0,
+          "limit": -150.0
+        }
+      },
       "sc16is752": {
         "enabled": true,
         "address": 72,
         "crystal_hz": 1843200,
         "pump": {
-          "channel": "A",
+          "channel": "B",
           "baud": 9600,
           "address": "1",
           "resolution": "high",
@@ -126,16 +179,12 @@
           "move_timeout_s": 60
         },
         "ext": {
-          "channel": "B",
+          "channel": "A",
           "baud": 9600,
           "address": "1",
           "reply": true,
-          "reply_timeout_s": 1.0
-        },
-        "solenoids": {
-          "pins": [0, 1, 2, 3],
-          "active_high": true,
-          "max_on_s": 0
+          "reply_timeout_s": 1.0,
+          "enabled": false
         },
         "gpio": {
           "4": "input",

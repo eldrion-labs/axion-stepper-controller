@@ -1,0 +1,113 @@
+# sequence-exercise_all.csv -- exercises every subsystem on the valve board
+# except the external DT system (ext / ext_wait).
+# Copy to /sequence.csv.
+#
+# Plumbing this assumes (from Sean, 2026-12-04):
+#   sol1_24v  3-way: rotary valve common -> PSD/4 syringe (off) / disc pump (on)
+#   sol2_24v  2-way: vent to atmosphere (on) / isolated (off)
+#   sol3_12v + sol4_12v  Lee manifold valves -- owned by the disc pump; this
+#                        sequence never switches them directly
+#   D0        trigger to the second Axion board
+#
+# CHECK BEFORE RUNNING
+#   * 24-port valve: port k = round(k * 3200 / 24) usteps from home.
+#   * DISC STAGE runs at the HOME port: make sure that port is capped or goes
+#     somewhere that can take +/-30 mbar of air. If it is open, disc_wait
+#     will time out (that is a clean abort, not a fault).
+#   * PSD/4 volumes are small (100 uL); fluid moves never overlap a rotary
+#     move, so the syringe is never pushing against a valve mid-rotation.
+
+display, Exercise all: start
+solenoid, all, off                # known state
+disc, release
+
+# ---------------------------------------------------------------- motor
+display, 1/7 Motor + encoder
+home_encoder
+move_to, 0, 2000
+verify, 30
+move_to, 133, 2000                # port 1
+display, Port 1  pos 133
+verify, 30
+move_to, 800, 2000                # port 6
+display, Port 6  pos 800
+verify, 30
+move_to, 1600, 2000               # port 12
+display, Port 12  pos 1600
+verify, 30
+move_to, 2400, 2000               # port 18
+display, Port 18  pos 2400
+verify, 30
+loop, 2                           # faster back-and-forth, counted loop
+  move_to, 0, 4000
+  move_to, 1600, 4000
+end_loop
+move_rel, 400, 2000, ccw          # relative move: 1600 -> 1200 (port 9)
+move_to, 0, 2000
+verify, 30
+
+# ---------------------------------------------------------------- solenoids
+display, 2/7 Solenoids
+solenoid, sol1_24v, on            # rotary common -> disc pump path
+wait, 0.5
+solenoid, sol1_24v, off           # rotary common -> syringe path
+wait, 0.5
+solenoid, 2, pulse, 0.3           # vent, blocking pulse (CSV number 2)
+wait, 0.5
+solenoid_switch, 1, 2             # sol1 on + sol2 off in one I2C write
+wait, 0.5
+solenoid, all, off
+solenoid, sol2_24v, pulse, 1.0, nowait   # vent runs while the valve moves
+move_to, 800, 2000
+move_to, 0, 2000
+wait, 0.5                         # pulse has ended on its own by now
+
+# ---------------------------------------------------------------- PSD/4
+display, 3/7 Syringe pump
+solenoid, sol1_24v, off           # rotary common -> syringe
+pump_init                         # homes plunger + valve
+pump_valve, in
+pump_aspirate, 100, 2000          # draw 100 uL
+pump_valve, out
+pump_dispense, 100, 2000          # push it back out
+pump_move, 2400, nowait           # nowait: returns at once...
+display, Pump moving (nowait)
+pump_wait                         # ...then wait for it
+pump_move, 0
+verify, 30
+
+# ---------------------------------------------------------------- disc pump
+display, 4/7 Disc pump pressure
+solenoid, sol2_24v, off           # vent closed
+solenoid, sol1_24v, on            # rotary common -> disc pump
+disc, pressure, 30
+disc_wait, 30, 5, 15              # within 5 mbar of 30 in 15 s, else abort
+disc_read
+wait, 3
+disc_read
+disc, off
+solenoid, sol2_24v, pulse, 1.0    # vent back to ~0
+
+display, 5/7 Disc pump vacuum
+disc, vacuum, -30                 # off -> vent -> valves -> settle -> on
+disc_wait, -30, 5, 15
+disc_read
+wait, 3
+disc_read
+disc, release                     # pump off, manifold valves de-energised
+solenoid, sol2_24v, pulse, 1.0    # vent
+solenoid, sol1_24v, off           # back to the syringe path
+
+# ---------------------------------------------------------------- 2nd board
+display, 6/7 Trigger board 2
+output, 0, 1                      # pulse D0 to the second Axion board
+wait, 0.2
+output, 0, 0
+wait, 10                          # time for board 2's move (adjust)
+
+# ---------------------------------------------------------------- finish
+display, 7/7 Return home
+move_to, 0, 2000
+verify, 30
+solenoid, all, off
+display, Exercise all: PASS

@@ -3,8 +3,10 @@ axion_modules.py - registry of optional I2C modules on the STEMMA QT bus.
 
 config.json lists what is attached:
 
-  "i2c": {"modules": {"as5601":  {"enabled": true, ...},
-                      "display": {"enabled": true, ...}}}
+  "i2c": {"modules": {"as5601":    {"enabled": true, ...},
+                      "display":   {"enabled": true, ...},
+                      "solenoids": {"enabled": true, ...},
+                      "lee_pump":  {"enabled": true, ...}}}
 
 load_modules() builds every enabled module and returns {name: object}.
 A module that is enabled but missing (unplugged, library not installed)
@@ -59,10 +61,52 @@ def _make_sc16is752(i2c, cfg, drv):
     return sio
 
 
+def _make_solenoids(i2c, cfg, drv):
+    """Adafruit I2C 8-ch solenoid driver (MCP23017). config.json:
+      "solenoids": {"enabled": true, "address": 32,
+                    "channels": [["sol1_24v", 4], ["sol2_24v", 5], ...],
+                    "max_on_s": {"sol3_12v": 30}}
+    "channels" is a LIST of [name, board channel 0-7] so its order (the
+    CSV numbers 1..n) survives JSON loading; "max_on_s" is optional."""
+    from axion_solenoid import SolenoidBank
+    chans = cfg.get("channels") or []
+    names = []
+    for entry in chans:
+        if (not isinstance(entry, (list, tuple)) or len(entry) != 2
+                or not isinstance(entry[1], int) or not 0 <= entry[1] <= 7):
+            raise ValueError('solenoids.channels entries must be ["name", 0-7], '
+                             "got %r" % (entry,))
+        names.append((str(entry[0]), entry[1]))
+    used = [c for _, c in names]
+    if len(set(used)) != len(used):
+        raise ValueError("solenoids.channels uses a channel twice: %r" % used)
+    max_on = {k: v for k, v in (cfg.get("max_on_s") or {}).items() if v}
+    bank = SolenoidBank(i2c, address=cfg.get("address", 0x20),
+                        names=names, max_on_s=max_on or None)
+    print("Solenoids at 0x%02X: %s" % (cfg.get("address", 0x20),
+          ", ".join("%s=ch%d" % nc for nc in names) or "no names"))
+    return bank
+
+
+def _make_lee_pump(i2c, cfg, drv):
+    """Lee Smart Pump Module on I2C + reversing manifold valves. The valves
+    come from the "solenoids" module, looked up when first used (modules
+    load alphabetically, so lee_pump is built before solenoids)."""
+    from axion_lee_pump import LeePumpI2C, PumpSystem
+    pump = LeePumpI2C(i2c, cfg.get("address", 37))
+    ps = PumpSystem(pump, cfg,
+                    solenoids=lambda: getattr(drv, "modules", {}).get("solenoids"))
+    print("Lee SPM at 0x%02X: %s, valves %s"
+          % (pump.address, pump.info(), ", ".join(ps.valves) or "NONE"))
+    return ps
+
+
 FACTORIES = {
     "as5601": _make_as5601,
     "display": _make_display,
     "sc16is752": _make_sc16is752,
+    "solenoids": _make_solenoids,
+    "lee_pump": _make_lee_pump,
 }
 
 
